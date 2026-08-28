@@ -9,41 +9,30 @@ export DEBIAN_FRONTEND=noninteractive
 # ============================================================
 # CONFIGURATION — edit these before launch
 # ============================================================
-AWS_REGION="eu-north-1" #<-- your AWS region
-DB_NAME="my-project-1-db" #<-- your RDS database name
-DB_HOST="my-project-1-db.cbimqqm4oa0x.eu-north-1.rds.amazonaws.com"  #<-- your RDS endpoint
-DB_PORT="3306" #<-- your RDS DB port
+AWS_REGION="eu-north-1"
+DB_NAME="my-project-1-db"
+DB_HOST="my-project-1-db.cbimqqm4oa0x.eu-north-1.rds.amazonaws.com"
+DB_PORT="3306"
 
 # SELF-MANAGED RDS CREDENTIALS
-DB_USER="admin"    #<-- enter your RDS master/db username here
-DB_PASSWORD="12345678" #<-- enter your RDS password here
+DB_USER="admin"
+DB_PASSWORD="12345678"
 
-EFS_ID="fs-0f80c9342a6443382"                     # <-- your EFS filesystem ID
+EFS_ID="fs-0f80c9342a6443382"
 EFS_MOUNT_TARGET="${EFS_ID}.efs.${AWS_REGION}.amazonaws.com"
 # ============================================================
-# NOTE: Security groups must allow:
-#   - this instance -> RDS on port 3306
-#   - this instance -> EFS mount targets on port 2049
-# ============================================================
 
-set -x   # safe to trace from here — nothing sensitive yet
+set -x   # Safe to trace from here — nothing sensitive yet
 
 # ---------------------------
-# 1. Determine public IP for the Nginx server_name (best-effort)
-# ---------------------------
-TOKEN=$(curl -s -S -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
-SITE_DOMAIN=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/public-ipv4 || true)
-[ -z "$SITE_DOMAIN" ] && SITE_DOMAIN="_"
-
-# ---------------------------
-# 2. System updates & base packages (nfs-common added for EFS)
+# 1. System updates & base packages
 # ---------------------------
 apt-get update -y
 apt-get upgrade -y
 apt-get install -y nginx mysql-client-core wget unzip curl jq software-properties-common nfs-common
 
 # ---------------------------
-# 3. Install PHP-FPM + extensions
+# 2. Install PHP-FPM + extensions & detect socket
 # ---------------------------
 apt-get install -y \
   php-cli php-fpm php-mysql php-curl php-gd php-mbstring php-xml php-soap php-intl php-zip
@@ -58,7 +47,7 @@ systemctl start "$PHP_FPM_SERVICE"
 
 PHP_FPM_SOCK=""
 for i in $(seq 1 10); do
-  PHP_FPM_SOCK=$(find /run/php -name "php*-fpm.sock" 2>/dev/null | head -n 1)
+  PHP_FPM_SOCK=$(find /run/php -name "php*-fpm.sock" ! -type l 2>/dev/null | head -n 1)
   [ -n "$PHP_FPM_SOCK" ] && break
   sleep 1
 done
@@ -68,15 +57,10 @@ if [ -z "$PHP_FPM_SOCK" ]; then
 fi
 
 # ---------------------------
-# 4. Mount EFS for shared wp-content
-#    Mounted first to a neutral path (/mnt/efs), then bind-mounted into
-#    wp-content later — this ordering avoids fighting with the WordPress
-#    extraction step below.
+# 3. Mount EFS for shared wp-content
 # ---------------------------
 mkdir -p /mnt/efs
 
-# Wait for the EFS mount target to be reachable (it can take a minute after
-# the filesystem/mount target is first created).
 for i in $(seq 1 30); do
   if getent hosts "${EFS_MOUNT_TARGET}" >/dev/null 2>&1; then
     break
@@ -87,13 +71,11 @@ done
 mount -t nfs4 -o nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport \
   "${EFS_MOUNT_TARGET}:/" /mnt/efs
 
-# Persist across reboots (idempotent — only add if not already present)
 grep -q "${EFS_MOUNT_TARGET}:/ /mnt/efs" /etc/fstab || \
   echo "${EFS_MOUNT_TARGET}:/ /mnt/efs nfs4 nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport,_netdev 0 0" >> /etc/fstab
 
 # ---------------------------
-# 5. Install WordPress CORE files locally (NOT shared)
-#    Idempotent: skip if already installed on this instance.
+# 4. Install WordPress CORE files locally
 # ---------------------------
 if [ ! -f /var/www/html/wp-load.php ]; then
   rm -rf /tmp/wordpress /tmp/latest.tar.gz
@@ -106,13 +88,10 @@ if [ ! -f /var/www/html/wp-load.php ]; then
 fi
 
 # ---------------------------
-# 6. Point wp-content at EFS
-#    - If EFS is empty (first instance ever), seed it from the freshly
-#      downloaded wp-content so plugins/themes/uploads dir structure exists.
-#    - Then remove the local wp-content and bind-mount EFS in its place.
+# 5. Point wp-content at EFS
 # ---------------------------
 if [ -z "$(ls -A /mnt/efs 2>/dev/null)" ]; then
-  echo "EFS is empty — seeding it from the local wp-content (first instance)."
+  echo "EFS is empty — seeding it from local wp-content."
   cp -r /var/www/html/wp-content/* /mnt/efs/
 fi
 
@@ -124,7 +103,7 @@ grep -q "/mnt/efs /var/www/html/wp-content" /etc/fstab || \
   echo "/mnt/efs /var/www/html/wp-content none bind,_netdev 0 0" >> /etc/fstab
 
 # ---------------------------
-# 7. Configure wp-config.php (skip if already configured — idempotency)
+# 6. Configure wp-config.php
 # ---------------------------
 cd /var/www/html
 if [ ! -f wp-config.php ]; then
@@ -134,8 +113,6 @@ if [ ! -f wp-config.php ]; then
   sed -i "s/username_here/${DB_USER}/" wp-config.php
   sed -i "s/localhost/${DB_HOST}:${DB_PORT}/" wp-config.php
 
-  # Password injected via PHP env var — avoids sed breaking on special
-  # characters and avoids the value appearing as a literal argument anywhere.
   set +x
   export DB_PASSWORD
   php -r "
@@ -145,50 +122,53 @@ if [ ! -f wp-config.php ]; then
   "
   set -x
 
-  # IMPORTANT: auth salts must be IDENTICAL across every instance sharing
-  # this site, or logins/sessions break when users hit a different server.
-  # Fetch once and reuse — store the salt block on EFS so every instance
-  # after the first pulls the SAME salts instead of generating fresh ones.
   if [ ! -f /mnt/efs/.wp-salts ]; then
     curl -s https://api.wordpress.org/secret-key/1.1/salt/ > /mnt/efs/.wp-salts
   fi
+
+  # Inject WordPress salts and ALB HTTPS proxy header configuration
   php -r "
   \$content = file_get_contents('wp-config.php');
+  
+  // Replace default salt placeholders
   \$content = preg_replace(
     '/define\(\s*\x27AUTH_KEY\x27.*?NONCE_SALT\x27,\s*\x27put your unique phrase here\x27\s*\);/s',
     trim(file_get_contents('/mnt/efs/.wp-salts')),
     \$content
   );
+
+  // Append ALB HTTPS proxy header rules before stop editing line
+  \$https_block = \"\n// Force WordPress to recognize HTTPS forwarded by the ALB\nif (isset(\\\$_SERVER['HTTP_X_FORWARDED_PROTO']) && \\\$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') {\n    \\\$_SERVER['HTTPS'] = 'on';\n}\n\ndefine('WP_HOME', 'https://edvinbprojects.xyz');\ndefine('WP_SITEURL', 'https://edvinbprojects.xyz');\n\n\";
+  
+  \$content = str_replace(\"/* That's all, stop editing!\", \$https_block . \"/* That's all, stop editing!\", \$content);
+  
   file_put_contents('wp-config.php', \$content);
   "
 fi
 
 # ---------------------------
-# 8. Auto-create database on RDS (sensitive — tracing off; idempotent by nature)
+# 7. Auto-create database on RDS
 # ---------------------------
 set +ex
 MYSQL_PWD="${DB_PASSWORD}" mysql -h "${DB_HOST}" -P "${DB_PORT}" -u "${DB_USER}" \
   -e "CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\`;" 2>/dev/null
-if [ $? -ne 0 ]; then
-  echo "WARNING: Could not auto-create DB — check RDS Security Group rules for inbound ${DB_PORT}."
-fi
 set -ex
 
 # ---------------------------
-# 9. File permissions
+# 8. File permissions
 # ---------------------------
 chown -R www-data:www-data /var/www/html
 find /var/www/html -type d -exec chmod 755 {} \;
 find /var/www/html -type f -exec chmod 644 {} \;
 
 # ---------------------------
-# 10. Configure Nginx
+# 9. Configure Nginx for ALB
 # ---------------------------
 cat > /etc/nginx/sites-available/wordpress <<NGINX_EOF
 server {
-    listen 80;
-    listen [::]:80;
-    server_name ${SITE_DOMAIN};
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
     root /var/www/html;
     index index.php index.html index.htm;
 
@@ -202,6 +182,7 @@ server {
         include snippets/fastcgi-php.conf;
         fastcgi_pass unix:${PHP_FPM_SOCK};
         fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
+        fastcgi_param HTTP_HOST \$http_host;
         fastcgi_read_timeout 300;
     }
 
@@ -219,7 +200,9 @@ server {
 }
 NGINX_EOF
 
+# Remove default sites completely to avoid conflicting pages
 rm -f /etc/nginx/sites-enabled/default
+rm -f /etc/nginx/sites-available/default
 ln -sf /etc/nginx/sites-available/wordpress /etc/nginx/sites-enabled/wordpress
 
 nginx -t
@@ -227,4 +210,4 @@ systemctl restart nginx
 systemctl enable nginx
 systemctl restart "$PHP_FPM_SERVICE"
 
-echo "=== WordPress deployment finished (PHP-FPM: ${PHP_FPM_SERVICE}, socket: ${PHP_FPM_SOCK}, EFS: ${EFS_ID}, server_name: ${SITE_DOMAIN}) ==="
+echo "=== WordPress deployment finished (PHP-FPM: ${PHP_FPM_SERVICE}, socket: ${PHP_FPM_SOCK}, EFS: ${EFS_ID}) ==="
