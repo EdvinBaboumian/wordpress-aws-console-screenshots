@@ -1,0 +1,76 @@
+my-project-1
+Region: eu-north-1 (Stockholm)
+
+1- VPC range: 10.0.0.0/16
+	4 subet, 2 public, 2 private
+	private-subnet-1:10.0.1.0/24 [eu-north-1a]
+	private-subnet-2:10.0.2.0/24 [eu-north-1b]
+	private-subnet-2:10.0.3.0/24 [eu-north-1c]
+	public-subnet-1:10.0.4.0/24 [eu-north-1a]
+	public-subnet-1:10.0.5.0/24 [eu-north-1b]
+	public-subnet-1:10.0.6.0/24 [eu-north-1c]
+
+2- create internet Gateway 
+	- attached to the VPC
+	- Route Table: 
+		Destination: vpc cidr => Target: Local
+		Destination: 0.0.0.0/0 => Target: igw
+
+3- EIP (Elastic IP)
+	1 static ip for nat-gateway: 13.63.211.22
+
+4- create NAT Gateway in public subnet
+	- Static IP: 13.63.211.22
+	- Route Table: 
+		Destination: vpc cidr => Target: Local
+		Destination: 0.0.0.0/0 => Target: igw
+
+5- Bastion Host in Public subnet
+	-located in the public subnet
+	-security group:
+		ssh from 0.0.0.0/0 (we have to ssh from 1 ip but my laptop don't have any static ip)
+	- create key for ec2s and copy to bastion host for connecting later to ec2s in private subnet
+
+6- RDS
+	- create KMS for encryting DB
+	-security group:
+		ssh from ec2-sg
+		mysql/aurora from ec2-sg
+	- create database
+		user: admin
+		endpoint: my-project-1-db.cbimqqm4oa0x.eu-north-1.rds.amazonaws.com
+		ARN: arn:aws:secretsmanager:eu-north-1:840032438695:secret:rds!db-e3c83ec1-66e1-43a0-a3da-389b1090e6f6-2ek0D6
+	- create read replica
+		
+7- EFS
+	-create EFS
+		add ec2-sg to every AZs
+		KMS encryption: efs-wp
+		ARN: arn:aws:elasticfilesystem:eu-north-1:840032438695:file-system/fs-0f80c9342a6443382
+		add NFS to ec2-sg
+8- Route53
+	-add hosted zone for public domain: edvinbprojects.xyz
+	-add A record and add subdomain with blank subdomain field and rout traffic to load balancer
+
+9- ACM
+	-request public certificate for public domain: edvinbprojects.xyz
+	-add cname record from ACM to Route53
+
+10- lunch template
+	create ec2 with user data that is in asg folder that install and confogure wordpress-nginx-connect to rds-mount wordpress wp-content folder to efs
+	
+11- ASG (auto scaling group)
+	- min 2 ec2 private subnet
+	- lunch template: my-project-1-lt
+	- ec2 Security group
+		http from alb-sg
+		nfs from ec2-sg
+		ssh from bastion-sg
+
+12- Application Load Balancer
+	- create Target Group
+	- create ALB 
+	- listeneres: http:80 Redirect to HTTPS - https:443 Forward to target group
+	- Security group
+		https from 0.0.0.0/0
+		http from 0.0.0.0/0
